@@ -7,7 +7,7 @@ toolchain go1.27.4
 replace github.com/roadrunner-server/endure/v2 => ../
 
 require (
-	github.com/roadrunner-server/endure/v2 v2.7.0
+	github.com/roadrunner-server/endure/v2 v2.7.2
 	github.com/roadrunner-server/errors v1.6.0
 	github.com/stretchr/testify v1.12.1
 )
