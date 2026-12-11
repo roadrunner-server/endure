@@ -9,7 +9,7 @@ require (
 	github.com/gorilla/mux v1.8.1
 	github.com/roadrunner-server/endure/v2 v2.7.2
 	github.com/rs/cors v1.11.1
-	go.etcd.io/bbolt v1.5.0
+	go.etcd.io/bbolt v1.5.1
 )
 
 replace github.com/roadrunner-server/endure/v2 => ../../
