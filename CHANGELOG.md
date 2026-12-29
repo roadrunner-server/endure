@@ -1,11 +1,10 @@
 # Changelog
 
-## [2.7.3](https://github.com/roadrunner-server/endure/compare/v2.7.2...v2.7.3) (2026-12-29)
+## 2.7.3 (2026-12-29)
 
+### 🎯 Core
 
-### Miscellaneous Chores
-
-* **release:** prepare v2.7.3 release ([46fd0be](https://github.com/roadrunner-server/endure/commit/46fd0bead7893fc83c39c215d25b5145cc813f14))
+- 📦 **Dependencies and tooling**: Update `golang.org/x/sys` to `v0.51.0`, the Go toolchain to `go1.27.5`, and add `release-please` automation.
 
 ## [2.7.2](https://github.com/roadrunner-server/endure/compare/v2.7.1...v2.7.2) (2026-11-27)
 
