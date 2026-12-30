@@ -42,16 +42,21 @@ jobs:
       - name: Install Go dependencies
         run: go mod download
 
-      - name: Run golang tests on ${{ matrix.os }}
+      - name: Run root unit tests on ${{ matrix.os }}
+        env:
+          GOWORK: 'off'
         run: |
-          mkdir ./coverage-ci
-          go test -v -race -cover -tags=debug -coverpkg=./... -coverprofile=./coverage-ci/backoff.txt -covermode=atomic ./tests/init
-          go test -v -race -cover -tags=debug -coverpkg=./... -coverprofile=./coverage-ci/happy_scenarios.txt -covermode=atomic ./tests/happy_scenarios
-          go test -v -race -cover -tags=debug -coverpkg=./... -coverprofile=./coverage-ci/interfaces.txt -covermode=atomic ./tests/interfaces
-          go test -v -race -cover -tags=debug -coverpkg=./... -coverprofile=./coverage-ci/issues.txt -covermode=atomic ./tests/issues
-          go test -v -race -cover -tags=debug -coverpkg=./... -coverprofile=./coverage-ci/stress.txt -covermode=atomic ./tests/stress
-          go test -v -race -cover -tags=debug -coverpkg=./... -coverprofile=./coverage-ci/disabled_vertices.txt -covermode=atomic ./tests/disabled_vertices
-          cat ./coverage-ci/*.txt > ./coverage-ci/summary.txt
+          mkdir -p ./coverage-ci
+          go test -v -race -coverprofile=./coverage-ci/root.txt -covermode=atomic ./...
+
+      - name: Run integration tests on ${{ matrix.os }}
+        working-directory: tests
+        run: go test -v -race -coverpkg=github.com/roadrunner-server/endure/v2/... -coverprofile=../coverage-ci/tests.txt -covermode=atomic ./...
+
+      - name: Merge coverage profiles
+        run: |
+          head -n 1 ./coverage-ci/root.txt > ./coverage-ci/summary.txt
+          tail -q -n +2 ./coverage-ci/root.txt ./coverage-ci/tests.txt >> ./coverage-ci/summary.txt
 
       - uses: codecov/codecov-action@v7.1.1 # Docs: <https://github.com/codecov/codecov-action>
         if: ${{ matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest' }}
@@ -59,4 +64,3 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           file: ./coverage-ci/summary.txt
           fail_ci_if_error: false
-

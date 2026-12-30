@@ -18,156 +18,136 @@
 </p>
 
 RoadRunner is an open-source (MIT licensed) high-performance PHP application server, load balancer, and process manager.
-It supports running as a service with the ability to extend its functionality on a per-project basis.
 
-RoadRunner includes PSR-7/PSR-17 compatible HTTP and HTTP/2 server and can be used to replace classic Nginx+FPM setup
-with much greater performance and flexibility.
-
-# Join our discord server: [Link](https://discord.gg/TFeEmCs)
-
-<p align="center">
-	<a href="https://roadrunner.dev/"><b>Official Website</b></a> |
-	<a href="https://roadrunner.dev/docs"><b>Documentation</b></a> |
-    <a href="https://forum.roadrunner.dev"><b>Forum</b></a> |
-    <a href="https://github.com/orgs/roadrunner-server/projects/4"><b>Release schedule</b></a>
-</p>
-
-Endure is an open-source (MIT licensed) plugin container with IoC (Inversion of Control).
+Endure is an open-source (MIT licensed) Go plugin container with Inversion of Control (IoC).
 
 ## Features
 
-- Supports interfaces (see examples)
-- Uses a graph to topologically sort, run, stop, and restart dependent plugins
-- Supports easy addition of Middleware plugins
-- Error reporting
+- Resolves interface dependencies across plugins.
+- Sorts plugins topologically to initialize and serve dependencies first, and stops them in reverse dependency order.
+- Uses plugin weights as a tie-breaker among ready plugins in topological order.
+- Supports collector callbacks for middleware and extension plugins.
+- Reports asynchronous runtime errors from `Serve` through a result channel.
 
 ## Installation
 
-```go
+```sh
 go get -u github.com/roadrunner-server/endure/v2
 ```
 
+## Quick Start
 
-### Why?
-
-Imagine you have an application in which you want to implement a plugin system. These plugins can depend on each other (via interfaces or directly). For example, we have 3 plugins: HTTP (to communicate with the world), DB (to save the world), and logger (to see the progress). In this particular case, we can't start HTTP before we start all other parts. Also, we have to initialize the logger first, because all parts of our system need the logger. All you need to do in Endure is to pass the `HTTP`, `DB`, and `Logger` structs to Endure and implement the `Endure` interface. So, the dependency graph will be the following:
-
-![Dependency Graph](https://github.com/roadrunner-server/endure/blob/master/images/graph.png)
-
-First, we initialize the `endure` container:
+Create a container with a `log/slog` level and optional configuration functions.
 
 ```go
-import (
-    "log/slog"
+container := endure.New(slog.LevelDebug, endure.Visualize())
+```
+
+Register pointers to plugin structs with `Register` or `RegisterAll`. Registration order does not change dependency order.
+
+```go
+err := container.RegisterAll(
+	&httpPlugin{},
+	&dbPlugin{},
+	&loggerPlugin{},
 )
-
-func main() {
-    container := endure.New(slog.LevelDebug, endure.Visualize())
+if err != nil {
+	panic(err)
 }
 ```
 
-Let's take a look at the `endure.New()` function:
-
-1. The first argument is the standard golang logger log level.
-2. The next arguments are optional and can be set using `Options`. For example, `endure.Visualize()` will show you a dot-compatible graph in the console. Then we need to pass our structures as references to the `RegisterAll` or `Register` function.
-
+Initialize and start the container.
 
 ```go
-err = container.RegisterAll(
-    &httpPlugin{},
-    &DBPlugin{},
-    &LoggerPlugin{},
-	)
-    if err != nil {
-        panic(err)
-    }
-```
-
-The order of plugins in the `RegisterAll` function does not matter.
-Next, we need to initialize and run our container:
-
-
-```go
-err := container.Init()
-    if err != nil {
-        panic(err)
+if err := container.Init(); err != nil {
+	panic(err)
 }
+
 errCh, err := container.Serve()
-    if err != nil {
-    	panic(err)
+if err != nil {
+	panic(err)
 }
 ```
 
-
-`errCh` is the channel with errors from all `Vertices`. You can identify the vertex by `vertexID`, which is presented in the `errCh` struct. Then just process the events from the `errCh`:
+Read runtime errors from `errCh`, then stop the container.
 
 ```go
-for {
-    select {
-        case e := <-errCh:
-            println(e.Error.Err.Error()) // just print the error, but actually error processing could be there
-            er := container.Stop()
-            if er != nil {
-                panic(er)
-            }
-        return
-    }
+for e := range errCh {
+	println(e.VertexID, e.Error.Error())
+	if err := container.Stop(); err != nil {
+		panic(err)
+	}
+	break
 }
 ```
 
-The start will proceed in topological order (Logger -> DB -> HTTP), and the stop in reverse-topological order automatically.
+## Plugin Interfaces
 
-### Endure main interface
+Every plugin must implement `Init(...) error`. All other interfaces are optional.
 
 ```go
 package sample
 
 import (
 	"context"
-	
+
 	"github.com/roadrunner-server/endure/v2/dep"
 )
 
-type (
-   // This is the main Endure service interface which may be implemented to Start (Serve) and Stop plugin (OPTIONAL)
-   Service interface {
-      // Serve
-      Serve() chan error
-      // Stop with context, if you reach the timeout, endure will force the exit via context deadline
-      Stop(context.Context) error
-      // Named return plugin's name
-      Named() string
-   }
+type Service interface {
+	Serve() chan error
+	Stop(context.Context) error
+}
 
-   // Provider declares the ability to provide dependencies to other plugins (OPTIONAL)
-   Provider interface {
-      Provides() []*dep.In
-   }
+type Named interface {
+	Name() string
+}
 
-   // Collector declares the ability to accept the plugins which match the provided method signature (OPTIONAL)
-   Collector interface {
-      Collects() []*dep.Out
-   }
-)
+type Weighted interface {
+	Weight() uint
+}
 
-// Init is mandatory to implement
-type Plugin struct{}
+type Provider interface {
+	Provides() []*dep.Out
+}
 
-func (p *Plugin) Init( /* deps here */) error {
-   return nil
+type Collector interface {
+	Collects() []*dep.In
 }
 ```
 
-Order is the following:
+- `Init(...) error` (required): receives interface dependencies implemented or provided by other registered plugins.
+- `Service` (optional): starts the plugin in `Serve` and stops it before the context deadline in `Stop`.
+- `Named` (optional): returns a user-friendly name used by `Plugins()`.
+- `Weighted` (optional): returns a priority weight used to break ties among ready vertices in topological order.
+- `Provider` (optional): exposes extra interface dependencies via `dep.Bind` or generic `dep.Provide[T]`.
+- `Collector` (optional): accepts matching interface dependencies via `dep.Fits` or generic `dep.Collect[T]`.
 
-1. `Init() error` - is mandatory to implement. For your structure (which you pass to `Endure`), you should have this method as the method of the struct (```go func (p *Plugin) Init() error {}```). It can accept as a parameter any passed to the `Endure` structure (see samples) or interface (with limitations).
-2. `Service` - is optional to implement. It has 2 methods: `Serve` which should run the plugin and return an initialized golang channel with errors, and `Stop` to shut down the plugin. The `Stop` and `Serve` should not block the execution.
-3. `Provider` - is optional to implement. It is used to provide some dependency if you need to extend your struct without deep modification.
-4. `Collector` - is optional to implement. It is used to mark a structure (vertex) as some struct dependency. It can accept interfaces that implement a caller.
-5. `Named` - is mandatory to implement. This is a special kind of interface that provides the name of the struct (plugin, vertex) to the caller. It is useful in the logger (for example) to know the user-friendly plugin name.
+## Provider and Collector Helpers
 
-Available options:
-1. `Visualize`: Graph visualization option via graphviz. The Graphviz diagram can be shown via stdout.
-2. `GracefulShutdownTimeout`: `time.Duration`. How long to wait for a vertex (plugin) to stop.
+Use `dep.Provide[T]` and `dep.Collect[T]` for typed bindings, or `dep.Bind` and `dep.Fits` for compatibility with older callers.
 
-The fully operational example is located in the `examples` folder.
+```go
+func (l *Logger) Provides() []*dep.Out {
+	return []*dep.Out{
+		dep.Provide[SuperLogger](l.LoggerInstance),
+	}
+}
+
+func (s *Server) Collects() []*dep.In {
+	return []*dep.In{
+		dep.Collect(func(m Middleware) {
+			s.middlewares = append(s.middlewares, m)
+		}),
+	}
+}
+```
+
+## Options
+
+- `GracefulShutdownTimeout(d time.Duration)`: sets the per-plugin shutdown timeout used during `Stop`. Non-positive values are ignored.
+- `Visualize()`: writes the resolved dependency graph in Graphviz DOT format to `stderr` during `Init`.
+- `WithLogger(log *slog.Logger)`: sets a custom `slog.Logger`. A nil logger is ignored.
+- `EnableProfiler()`: starts a `net/http/pprof` server on `0.0.0.0:6061` until `Stop` is called.
+
+See [examples/sample_1](examples/sample_1) for a complete runnable example.

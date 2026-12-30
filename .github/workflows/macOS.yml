@@ -42,12 +42,11 @@ jobs:
       - name: Install Go dependencies
         run: go mod download
 
-      - name: Run golang tests on ${{ matrix.os }}
-        run: |
-          go test -v -race -cover -tags=debug ./tests/init
-          go test -v -race -cover -tags=debug ./tests/happy_scenarios
-          go test -v -race -cover -tags=debug ./tests/interfaces
-          go test -v -race -cover -tags=debug ./tests/issues
-          go test -v -race -cover -tags=debug ./tests/stress
-          go test -v -race -cover -tags=debug ./tests/disabled_vertices
+      - name: Run root unit tests on ${{ matrix.os }}
+        env:
+          GOWORK: 'off'
+        run: go test -v -race -cover ./...
 
+      - name: Run integration tests on ${{ matrix.os }}
+        working-directory: tests
+        run: go test -v -race ./...
