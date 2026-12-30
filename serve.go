@@ -1,65 +1,103 @@
 package endure
 
 import (
-	"reflect"
-	"sort"
+	"context"
+	"log/slog"
 
-	"github.com/roadrunner-server/endure/v2/graph"
 	"github.com/roadrunner-server/errors"
-	"go.uber.org/zap"
 )
 
-func (e *Endure) serve() error {
-	/*
-		topological order
-	*/
+func (e *Endure) serve() (<-chan *Result, error) {
 	vertices := e.graph.TopologicalOrder()
-	serveVertices := make([]*graph.Vertex, len(vertices))
-	copy(serveVertices, vertices)
-
-	sort.Slice(serveVertices, func(i, j int) bool {
-		return serveVertices[i].Weight() > serveVertices[j].Weight()
-	})
-
-	if len(serveVertices) == 0 {
-		return errors.E(errors.Str("error occurred, nothing to run"))
+	if len(vertices) == 0 {
+		return nil, errors.E(errors.Str("error occurred, nothing to run"))
 	}
 
-	for i := range serveVertices {
-		if !serveVertices[i].IsActive() {
+	pollCtx, pollCancel := context.WithCancel(context.Background())
+	resultsCh := make(chan *Result)
+
+	for _, v := range vertices {
+		if !v.IsActive() {
 			continue
 		}
 
-		if !reflect.TypeOf(serveVertices[i].Plugin()).Implements(reflect.TypeFor[Service]()) {
+		svc, ok := v.Plugin().(Service)
+		if !ok {
 			continue
 		}
 
-		serveMethod, _ := reflect.TypeOf(serveVertices[i].Plugin()).MethodByName(ServeMethodName)
+		vertexID := v.ID().String()
+		e.log.Debug("calling serve method", slog.String("plugin", vertexID))
 
-		e.log.Debug("calling serve method", zap.String("plugin", serveVertices[i].ID().String()))
-		ret := serveMethod.Func.Call([]reflect.Value{reflect.ValueOf(serveVertices[i].Plugin())})[0].Interface()
-		if ret != nil {
-			if errCh, ok := ret.(chan error); ok && errCh != nil {
-				// check if we have an error in the user's channel
+		errCh := svc.Serve()
+		if errCh == nil {
+			continue
+		}
+
+		select {
+		case err, ok := <-errCh:
+			if !ok {
+				continue
+			}
+			if err != nil {
+				pollCancel()
+				e.pollWG.Wait()
+				return nil, errors.E(
+					errors.FunctionCall,
+					errors.Errorf("serve error from the plugin %s stopping execution, error: %v", vertexID, err),
+				)
+			}
+			e.poll(pollCtx, vertexID, errCh, resultsCh)
+		default:
+			e.poll(pollCtx, vertexID, errCh, resultsCh)
+		}
+	}
+
+	e.pollCancel = pollCancel
+	e.userResultsCh = resultsCh
+	e.serving = true
+
+	return resultsCh, nil
+}
+
+func (e *Endure) poll(ctx context.Context, vertexID string, errCh <-chan error, resultsCh chan<- *Result) {
+	e.pollWG.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case err, ok := <-errCh:
+				if !ok {
+					return
+				}
+				if err == nil {
+					continue
+				}
+				e.log.Error("plugin returned an error from the Serve method", slog.Any("error", err), slog.String("plugin", vertexID))
 				select {
-				case er := <-errCh:
-					return errors.E(
-						errors.FunctionCall,
-						errors.Errorf(
-							"serve error from the plugin %s stopping execution, error: %v",
-							serveVertices[i].ID().String(), er),
-					)
-				default:
-					// if we don't have an error in the user's channel, activate poller
-					e.poll(&result{
-						// listen for the user's error channel
-						errCh:    errCh,
-						vertexID: serveVertices[i].ID().String(),
-					})
+				case resultsCh <- &Result{
+					Error:    err,
+					VertexID: vertexID,
+				}:
+				case <-ctx.Done():
+					return
 				}
 			}
 		}
+	})
+}
+
+func (e *Endure) stopPollers() {
+	if e.pollCancel != nil {
+		e.pollCancel()
+		e.pollWG.Wait()
+		e.pollCancel = nil
 	}
 
-	return nil
+	if e.userResultsCh != nil {
+		close(e.userResultsCh)
+		e.userResultsCh = nil
+	}
+
+	e.serving = false
 }

@@ -1,157 +1,89 @@
 package endure
 
 import (
+	"log/slog"
 	"reflect"
 
+	"github.com/roadrunner-server/endure/v2/internal/graph"
 	"github.com/roadrunner-server/errors"
-	"go.uber.org/zap"
 )
 
-func (e *Endure) init() error {
-	/*
-		topological order
-	*/
+func (e *Endure) init(initArgs map[reflect.Type][]reflect.Type) error {
+	const op = errors.Op("endure_initialize")
 	vertices := e.graph.TopologicalOrder()
-
 	if len(vertices) == 0 {
-		return errors.E(errors.Str("error occurred, nothing to run"))
+		return errors.E(op, errors.Str("error occurred, nothing to run"))
 	}
 
-	for i := range vertices {
-		if !vertices[i].IsActive() {
+vertexLoop:
+	for _, v := range vertices {
+		if !v.IsActive() {
 			continue
 		}
 
-		initMethod, _ := reflect.TypeOf(vertices[i].Plugin()).MethodByName(InitMethodName)
+		args := initArgs[v.ID()]
+		inVals := make([]reflect.Value, 1, 1+len(args))
+		inVals[0] = reflect.ValueOf(v.Plugin())
 
-		args := make([]reflect.Type, initMethod.Type.NumIn())
-		for j := range initMethod.Type.NumIn() {
-			args[j] = initMethod.Type.In(j)
-		}
-
-		var inVals []reflect.Value
-		inVals = append(inVals, reflect.ValueOf(vertices[i].Plugin()))
-		// has deps if > 1
-		if len(args) > 1 {
-			// exclude first arg (its receiver)
-			arg := args[1:]
-			for j := range arg {
-				plugin := e.registar.ImplementsExcept(arg[j], vertices[i].Plugin())
-				if len(plugin) == 0 {
-					del := e.graph.Remove(vertices[i].Plugin())
-					for k := range del {
-						e.registar.Remove(del[k].Plugin())
-						e.log.Debug(
-							"plugin disabled, not enough Init dependencies",
-							zap.String("name", del[k].ID().String()),
-						)
-					}
-
-					continue
-				}
-
-				// check if the provided plugin dep has a method
-				// existence of the method indicates that the dep provided by this plugin should be obtained via the method call
-				switch plugin[0].Method() == "" {
-				// we don't have a method, that means, plugin itself implements the dep
-				case true:
-					inVals = append(inVals, reflect.ValueOf(plugin[0].Plugin()))
-
-					// we have a method, thus we need to get the value, because previous plugin have registered it's provided deps
-				case false:
-					value, ok := e.registar.TypeValue(plugin[0].Plugin(), arg[j])
-					if !ok {
-						return errors.E("this is likely a bug, nil value from the implements. Value should be initialized due to the topological order")
-					}
-					inVals = append(inVals, value)
-				}
+		for _, argType := range args {
+			matches := e.registrar.ImplementsExcept(argType, v.ID())
+			if len(matches) == 0 {
+				e.disableVertex(v, initArgs)
+				continue vertexLoop
 			}
+
+			val, err := matches[0].Value()
+			if err != nil {
+				return errors.E(op, err)
+			}
+			inVals = append(inVals, val)
 		}
 
+		initMethod, _ := v.ID().MethodByName(InitMethodName)
 		ret := initMethod.Func.Call(inVals)
-		if len(ret) > 1 {
-			// fatal error, clean the graph
-			e.graph.Clean()
-			return errors.E("Init function should return only error, `Init(args) error {}`")
-		}
-
-		if ret[0].Type() != reflect.TypeFor[error]() {
-			// fatal error, clean the graph
-			e.graph.Clean()
-			return errors.E("Init function return type should be the error")
-		}
-
-		if ret[0].Interface() != nil {
-			// may panic here?
-			if _, ok := reflect.TypeAssert[error](ret[0]); !ok {
-				// fatal error, clean the graph
-				e.graph.Clean()
-				return errors.E("Init function should return only error, `Init(args) error {}`")
+		if err, ok := reflect.TypeAssert[error](ret[0]); ok && err != nil {
+			if errors.Is(errors.Disabled, err) {
+				e.log.Debug("plugin disabled", slog.String("name", v.ID().String()))
+				e.disableVertex(v, initArgs)
+				continue vertexLoop
 			}
 
-			if errors.Is(errors.Disabled, ret[0].Interface().(error)) {
-				e.log.Debug(
-					"plugin disabled",
-					zap.String("name", vertices[i].ID().String()),
-				)
-				// delete vertex and continue
-				plugins := e.graph.Remove(vertices[i].Plugin())
-
-				for j := range plugins {
-					e.log.Debug(
-						"destination plugin disabled because root was disabled",
-						zap.String("name", plugins[j].ID().String()),
-					)
-					e.registar.Remove(plugins[j].Plugin())
-				}
-				continue
-			}
-
-			// fatal error, clean the graph
-			e.graph.Clean()
-			return ret[0].Interface().(error)
+			return err
 		}
 
-		// add vertex itself
-		vrtx := vertices[i].Plugin()
-		e.registar.Update(vrtx, reflect.TypeOf(vrtx), func() reflect.Value {
-			return reflect.ValueOf(vrtx)
-		})
+		e.registrar.MarkInitialized(v.ID())
+	}
 
-		if provider, ok := vertices[i].Plugin().(Provider); ok {
-			out := provider.Provides()
-			for j := range out {
-				providesMethod, okk := reflect.TypeOf(vertices[i].Plugin()).MethodByName(out[j].Method)
-				if !okk {
-					e.log.Warn("registered method doesn't exists ??")
-					continue
-				}
-
-				tp := out[j].Type
-				pl := vertices[i].Plugin()
-				in := []reflect.Value{inVals[0]}
-				e.registar.Update(pl, tp, func() reflect.Value {
-					vals := providesMethod.Func.Call(in)
-					if len(vals) != 1 {
-						panic("provides method should provide only 1 arg - structure")
-					}
-
-					return vals[0]
-				})
-			}
+	for _, v := range vertices {
+		if v.IsActive() {
+			return nil
 		}
 	}
 
-	inactive := 0
-	for i := range vertices {
-		if !vertices[i].IsActive() {
-			inactive++
+	return errors.E(op, errors.Str("all plugins are disabled, nothing to serve"))
+}
+
+func (e *Endure) disableVertex(root *graph.Vertex, initArgs map[reflect.Type][]reflect.Type) {
+	queue := []*graph.Vertex{root}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		if !cur.IsActive() {
+			continue
+		}
+
+		e.graph.Deactivate(cur)
+		e.registrar.Remove(cur.ID())
+		if cur != root {
+			e.log.Debug("destination plugin disabled because dependency was disabled", slog.String("name", cur.ID().String()))
+		}
+
+		for _, dep := range e.graph.ActiveInitDependents(cur) {
+			if !e.hasAllInitDeps(dep, initArgs[dep.ID()]) {
+				queue = append(queue, dep)
+			}
 		}
 	}
-
-	if inactive == len(vertices) {
-		return errors.E(errors.Str("All plugins are disabled, nothing to serve"))
-	}
-
-	return nil
 }

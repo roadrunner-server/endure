@@ -210,4 +210,5 @@ func TestEndure_VisualizeStdOut(t *testing.T) {
 
 	assert.NoError(t, c.Init())
 	_, _ = c.Serve()
+	assert.NoError(t, c.Stop())
 }

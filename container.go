@@ -7,74 +7,45 @@ import (
 )
 
 const (
-	// InitMethodName is the function fn for the reflection
+	// InitMethodName is the required initialization method name for plugins.
 	InitMethodName = "Init"
-	// ServeMethodName is the function fn for the Serve
-	ServeMethodName = "Serve"
-	// StopMethodName is the function fn for the reflection to Stop the service
-	StopMethodName = "Stop"
 )
 
-// Result is the information which endure sends to the user
+// Result contains an asynchronous Serve error reported by a plugin vertex.
 type Result struct {
 	Error    error
 	VertexID string
 }
 
-type result struct {
-	// error channel from vertex
-	errCh chan error
-	// error from the channel
-	err error
-	// unique vertex id
-	vertexID string
-}
-
 type (
-	// Service interface can be implemented by the plugin to use Start-Stop functionality
+	// Service defines optional start and stop lifecycle methods for a plugin.
 	Service interface {
-		// Serve starts the plugin
+		// Serve starts the plugin and returns a channel for runtime errors.
 		Serve() chan error
-		// Stop stops the plugin
+		// Stop stops the plugin before ctx expires.
 		Stop(context.Context) error
 	}
 
-	// Named -> Name of the service
+	// Named provides an optional user-friendly plugin name.
 	Named interface {
-		// Name return user-friendly name of the plugin
+		// Name returns the user-friendly name of the plugin.
 		Name() string
 	}
 
-	// Container - Internal container interface
-	Container interface {
-		// Serve used to Start the plugin in topological order
-		Serve() (<-chan *Result, error)
-		// Stop stops the plugins in rev-topological order
-		Stop() error
-		// Register registers one plugin in container
-		Register(service any) error
-		// Plugins method is responsible for returning an all registered plugins
-		Plugins() string
-		// RegisterAll register set of comma separated plugins in container
-		RegisterAll(service ...any) error
-		// Init initializes all plugins (calling Init function), calculate vertices, invoke Collects and Provided functions if exist
-		Init() error
-	}
-
-	// Provider declares the ability to provide service edges of declared types.
+	// Provider declares service edges provided by plugin methods.
 	Provider interface {
-		// Provides function return set of functions which provided dependencies to other plugins
+		// Provides returns provider bindings exposed to other plugins.
 		Provides() []*dep.Out
 	}
 
-	// Weighted is optional to implement, but when implemented the return value added during the topological sort
+	// Weighted assigns a scheduling weight used as a tie-breaker in topological order.
 	Weighted interface {
 		Weight() uint
 	}
 
-	// Collector declares the ability to accept the plugins which match the provided method signature.
+	// Collector declares interface dependencies received through callbacks.
 	Collector interface {
-		// Collects search for the plugins which implements given interfaces in the args
+		// Collects returns collector callbacks matched against registered plugins.
 		Collects() []*dep.In
 	}
 )
