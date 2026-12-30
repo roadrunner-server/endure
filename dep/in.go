@@ -42,6 +42,11 @@ func Collect[T any](callback func(T)) *In {
 	return &In{
 		Type: t,
 		Callback: func(p any) {
+			if p == nil {
+				var zero T
+				callback(zero)
+				return
+			}
 			callback(p.(T))
 		},
 	}

@@ -57,8 +57,8 @@ func (e *Endure) resolveEdges() (map[reflect.Type][]reflect.Type, error) {
 
 		if collector, ok := v.Plugin().(Collector); ok {
 			for _, in := range collector.Collects() {
-				if in == nil || in.Type == nil {
-					return nil, errors.Errorf("plugin %s returned a nil collector entry", v.ID().String())
+				if in == nil || in.Type == nil || in.Type.Kind() != reflect.Interface || in.Callback == nil {
+					return nil, errors.Errorf("plugin %s returned an invalid collector entry", v.ID().String())
 				}
 			}
 		}

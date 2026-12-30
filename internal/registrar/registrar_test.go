@@ -163,3 +163,59 @@ func TestRegistrarProviderErrorAndLifecycle(t *testing.T) {
 		t.Fatal("expected error for zero Match")
 	}
 }
+
+type stubGreeter[T any] struct{}
+
+func (s *stubGreeter[T]) Greet() string { return "stub" }
+
+func TestRegistrarSortStabilityAboveCutoff(t *testing.T) {
+	t.Parallel()
+
+	target := reflect.TypeFor[greeter]()
+	r := New()
+
+	fillers := []any{
+		&stubGreeter[int]{},
+		&stubGreeter[int8]{},
+		&stubGreeter[int16]{},
+		&stubGreeter[int32]{},
+		&stubGreeter[int64]{},
+		&stubGreeter[uint]{},
+		&stubGreeter[uint8]{},
+		&stubGreeter[uint16]{},
+		&stubGreeter[uint32]{},
+		&stubGreeter[uint64]{},
+		&stubGreeter[uintptr]{},
+		&stubGreeter[float32]{},
+		&stubGreeter[float64]{},
+		&stubGreeter[string]{},
+		&stubGreeter[bool]{},
+	}
+
+	for _, f := range fillers[:7] {
+		r.InsertPlugin(reflect.TypeOf(f), f, 10)
+	}
+
+	p := &multiProviderPlugin{}
+	pt := reflect.TypeOf(p)
+	r.InsertPlugin(pt, p, 10)
+	r.InsertProvider(pt, dep.Bind((*greeter)(nil), p.First))
+	r.InsertProvider(pt, dep.Bind((*greeter)(nil), p.Second))
+
+	for _, f := range fillers[7:] {
+		r.InsertPlugin(reflect.TypeOf(f), f, 10)
+	}
+
+	for range 20 {
+		matches := r.ImplementsExcept(target, nil)
+		if len(matches) != len(fillers)+2 {
+			t.Fatalf("expected %d matches, got %d", len(fillers)+2, len(matches))
+		}
+		if matches[7].Plugin != p || matches[7].Method != "First" {
+			t.Fatalf("expected First at index 7, got %+v", matches[7])
+		}
+		if matches[8].Plugin != p || matches[8].Method != "Second" {
+			t.Fatalf("expected Second at index 8, got %+v", matches[8])
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -30,6 +31,18 @@ type nilOutProvider struct{}
 
 func (n *nilOutProvider) Init() error          { return nil }
 func (n *nilOutProvider) Provides() []*dep.Out { return []*dep.Out{nil} }
+
+type manualEmptyOutProvider struct{}
+
+func (m *manualEmptyOutProvider) Init() error          { return nil }
+func (m *manualEmptyOutProvider) Provides() []*dep.Out { return []*dep.Out{{}} }
+
+type manualNonIfaceOutProvider struct{}
+
+func (m *manualNonIfaceOutProvider) Init() error { return nil }
+func (m *manualNonIfaceOutProvider) Provides() []*dep.Out {
+	return []*dep.Out{{Type: reflect.TypeFor[int]()}}
+}
 
 type missingInitPlugin struct{}
 
@@ -58,6 +71,25 @@ type nilInCollector struct{}
 func (n *nilInCollector) Init() error         { return nil }
 func (n *nilInCollector) Collects() []*dep.In { return []*dep.In{nil} }
 
+type manualEmptyInCollector struct{}
+
+func (m *manualEmptyInCollector) Init() error         { return nil }
+func (m *manualEmptyInCollector) Collects() []*dep.In { return []*dep.In{{}} }
+
+type manualNonIfaceInCollector struct{}
+
+func (m *manualNonIfaceInCollector) Init() error { return nil }
+func (m *manualNonIfaceInCollector) Collects() []*dep.In {
+	return []*dep.In{{Type: reflect.TypeFor[int](), Callback: func(any) {}}}
+}
+
+type manualNilCallbackCollector struct{}
+
+func (m *manualNilCallbackCollector) Init() error { return nil }
+func (m *manualNilCallbackCollector) Collects() []*dep.In {
+	return []*dep.In{{Type: reflect.TypeFor[ifaceA](), Callback: nil}}
+}
+
 type failingInitPlugin struct{ err error }
 
 func (f *failingInitPlugin) Init() error { return f.err }
@@ -66,7 +98,6 @@ func TestRegisterValidation(t *testing.T) {
 	t.Parallel()
 
 	var typedNil *noopPlugin
-	intVal := 42
 
 	cases := []struct {
 		name    string
@@ -76,8 +107,10 @@ func TestRegisterValidation(t *testing.T) {
 		{name: "nil plugin", plugin: nil, wantErr: true},
 		{name: "value struct", plugin: noopPlugin{}, wantErr: true},
 		{name: "typed nil pointer", plugin: typedNil, wantErr: true},
-		{name: "pointer to int", plugin: &intVal, wantErr: true},
+		{name: "pointer to int", plugin: new(42), wantErr: true},
 		{name: "nil provider entry", plugin: &nilOutProvider{}, wantErr: true},
+		{name: "empty manual provider entry", plugin: &manualEmptyOutProvider{}, wantErr: true},
+		{name: "non-interface manual provider entry", plugin: &manualNonIfaceOutProvider{}, wantErr: true},
 		{name: "valid plugin pointer", plugin: &noopPlugin{}, wantErr: false},
 	}
 
@@ -90,7 +123,7 @@ func TestRegisterValidation(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("Register error = %v, wantErr %v", err, tc.wantErr)
 			}
-			if tc.name == "nil provider entry" && c.graph.Len() != 0 {
+			if tc.wantErr && c.graph.Len() != 0 {
 				t.Fatalf("failed Register left %d vertices in graph", c.graph.Len())
 			}
 		})
@@ -138,6 +171,9 @@ func TestInitValidation(t *testing.T) {
 		{name: "two return Init", plugin: &twoReturnInitPlugin{}},
 		{name: "non-error return Init", plugin: &nonErrorReturnInitPlugin{}},
 		{name: "nil collector entry", plugin: &nilInCollector{}},
+		{name: "empty manual collector entry", plugin: &manualEmptyInCollector{}},
+		{name: "non-interface manual collector entry", plugin: &manualNonIfaceInCollector{}},
+		{name: "nil callback manual collector entry", plugin: &manualNilCallbackCollector{}},
 		{name: "fatal Init error", plugin: &failingInitPlugin{err: fatalErr}},
 	}
 
@@ -224,12 +260,12 @@ func (c *collectorOfA) Collects() []*dep.In {
 
 type missingDepRoot struct{}
 
-func (m *missingDepRoot) Init(ifaceB) error { return nil }
+func (m *missingDepRoot) Init(ifaceA) error { return nil }
 func (m *missingDepRoot) b()                {}
 
 type missingDepMid struct{}
 
-func (m *missingDepMid) Init(ifaceC) error { return nil }
+func (m *missingDepMid) Init(ifaceB) error { return nil }
 func (m *missingDepMid) c()                {}
 
 type ifaceC interface{ c() }
@@ -243,6 +279,7 @@ type fanoutIface interface{ fan() }
 type disabledFanoutRoot struct{}
 
 func (d *disabledFanoutRoot) Init() error { return errors.E(errors.Disabled) }
+func (d *disabledFanoutRoot) a()          {}
 func (d *disabledFanoutRoot) fan()        {}
 
 type fanoutSurvived struct{ got fanoutIface }
@@ -321,7 +358,7 @@ func TestCascadingDisabledBehavior(t *testing.T) {
 
 		surv := &fanoutSurvived{}
 		c := New(nil, WithLogger(quietLogger()))
-		if err := c.RegisterAll(&disabledA{}, &depB{}, &disabledFanoutRoot{}, &fanoutProvider{}, surv); err != nil {
+		if err := c.RegisterAll(&disabledFanoutRoot{}, &depB{}, &fanoutProvider{}, surv); err != nil {
 			t.Fatalf("RegisterAll failed: %v", err)
 		}
 		if err := c.Init(); err != nil {
@@ -340,7 +377,7 @@ func TestCascadingDisabledBehavior(t *testing.T) {
 		t.Parallel()
 
 		c := New(nil, WithLogger(quietLogger()))
-		if err := c.RegisterAll(&missingDepRoot{}, &missingDepMid{}, &missingDepLeaf{}, &survivorD{}); err != nil {
+		if err := c.RegisterAll(&missingDepLeaf{}, &missingDepMid{}, &missingDepRoot{}, &survivorD{}); err != nil {
 			t.Fatalf("RegisterAll failed: %v", err)
 		}
 		if err := c.Init(); err != nil {
@@ -392,6 +429,14 @@ func (m *multiProvider) Second() *providedA {
 	return &providedA{label: "second"}
 }
 
+type nilIfaceProvider struct{}
+
+func (n *nilIfaceProvider) Init() error { return nil }
+func (n *nilIfaceProvider) Provides() []*dep.Out {
+	return []*dep.Out{dep.Provide[ifaceA](n.ProvideNil)}
+}
+func (n *nilIfaceProvider) ProvideNil() ifaceA { return nil }
+
 func TestProvidesErrorAndMultipleMethods(t *testing.T) {
 	t.Parallel()
 
@@ -428,6 +473,22 @@ func TestProvidesErrorAndMultipleMethods(t *testing.T) {
 		rrErr, ok := stderrors.AsType[*errors.Error](err)
 		if !ok || !stderrors.Is(rrErr.Err, sentinel) {
 			t.Fatalf("expected sentinel error wrapped in *errors.Error, got %v", err)
+		}
+	})
+
+	t.Run("nil interface from provider passes nil to collector without panic", func(t *testing.T) {
+		t.Parallel()
+
+		col := &collectorOfA{}
+		c := New(nil, WithLogger(quietLogger()))
+		if err := c.RegisterAll(&nilIfaceProvider{}, col); err != nil {
+			t.Fatalf("RegisterAll failed: %v", err)
+		}
+		if err := c.Init(); err != nil {
+			t.Fatalf("Init failed: %v", err)
+		}
+		if len(col.items) != 1 || col.items[0] != nil {
+			t.Fatalf("expected single nil item, got %#v", col.items)
 		}
 	})
 }
@@ -750,7 +811,7 @@ func TestServeStopAndPollerLifecycle(t *testing.T) {
 		type secondSvc struct {
 			chanService
 		}
-		s2 := &secondSvc{chanService{serveFn: func() chan error { return nilThenErrCh }}}
+		s2 := &secondSvc{serveFn: func() chan error { return nilThenErrCh }}
 
 		c := New(nil, WithLogger(quietLogger()))
 		if err := c.RegisterAll(closedSvc, s2); err != nil {
@@ -777,46 +838,145 @@ func TestServeStopAndPollerLifecycle(t *testing.T) {
 func TestProfilerServesHTTPAndStops(t *testing.T) {
 	t.Parallel()
 
-	opt := EnableProfiler()
-	cOpt := &Endure{}
-	opt(cOpt)
-	if cOpt.profilerAddr != defaultProfilerAddr {
-		t.Fatalf("profilerAddr = %q, want %q", cOpt.profilerAddr, defaultProfilerAddr)
-	}
+	t.Run("EnableProfiler starts on Serve and stops on Stop", func(t *testing.T) {
+		t.Parallel()
 
-	var lc net.ListenConfig
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen failed: %v", err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("Close failed: %v", err)
-	}
+		c := New(nil, WithLogger(quietLogger()), EnableProfiler())
+		if c.profilerAddr != defaultProfilerAddr {
+			t.Fatalf("profilerAddr = %q, want %q", c.profilerAddr, defaultProfilerAddr)
+		}
+		if c.profilerSrv != nil {
+			t.Fatal("expected profiler to remain stopped after New")
+		}
 
-	c := New(nil, WithLogger(quietLogger()))
-	c.startProfiler(addr)
-	if c.profilerSrv == nil {
-		t.Fatalf("startProfiler(%s) failed", addr)
-	}
-	defer func() {
+		c.profilerAddr = "127.0.0.1:0"
+		if err := c.Register(&noopPlugin{}); err != nil {
+			t.Fatalf("Register failed: %v", err)
+		}
+		if err := c.Init(); err != nil {
+			t.Fatalf("Init failed: %v", err)
+		}
+		if c.profilerSrv != nil {
+			t.Fatal("expected profiler to remain stopped after Init")
+		}
+
+		if _, err := c.Serve(); err != nil {
+			t.Fatalf("Serve failed: %v", err)
+		}
+		if c.profilerSrv == nil {
+			t.Fatal("expected profiler to start during Serve")
+		}
+
+		if err := c.Stop(); err != nil {
+			t.Fatalf("Stop failed: %v", err)
+		}
+		if c.profilerSrv != nil {
+			t.Fatal("expected profiler to stop during Stop")
+		}
+	})
+
+	t.Run("failed Init stops profiler via clean", func(t *testing.T) {
+		t.Parallel()
+
+		c := New(nil, WithLogger(quietLogger()))
+		if addr := c.startProfiler("127.0.0.1:0"); addr == "" {
+			t.Fatal("startProfiler failed")
+		}
+		if err := c.Register(&failingInitPlugin{err: stderrors.New("boom")}); err != nil {
+			t.Fatalf("Register failed: %v", err)
+		}
+		if err := c.Init(); err == nil {
+			t.Fatal("expected Init error")
+		}
+		if c.profilerSrv != nil {
+			t.Fatal("expected failed Init to stop profiler")
+		}
+	})
+
+	t.Run("HTTP endpoint serves 200 OK on ephemeral port", func(t *testing.T) {
+		t.Parallel()
+
+		c := New(nil, WithLogger(quietLogger()))
+		addr := c.startProfiler("127.0.0.1:0")
+		if addr == "" {
+			t.Fatal("startProfiler failed")
+		}
+		defer func() {
+			c.stopProfiler()
+			if c.profilerSrv != nil {
+				t.Fatal("expected profiler server to be nil after stopProfiler")
+			}
+		}()
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/debug/pprof/", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext failed: %v", err)
+		}
+		var client http.Client
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET /debug/pprof/ failed: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("unexpected status code: got %d, want %d", resp.StatusCode, http.StatusOK)
+		}
+	})
+
+	t.Run("stopProfiler forces Close when Shutdown times out", func(t *testing.T) {
+		t.Parallel()
+
+		var lc net.ListenConfig
+		ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Listen failed: %v", err)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+
+		srv := &http.Server{
+			ReadHeaderTimeout: defaultReadHeaderTimeout,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				close(entered)
+				<-release
+				w.WriteHeader(http.StatusOK)
+			}),
+		}
+
+		c := New(nil, WithLogger(quietLogger()), GracefulShutdownTimeout(30*time.Millisecond))
+		c.profilerSrv = srv
+		c.profilerWG.Go(func() {
+			_ = srv.Serve(ln)
+		})
+
+		reqDone := make(chan error, 1)
+		go func() {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/", nil)
+			if err != nil {
+				reqDone <- err
+				return
+			}
+			var client http.Client
+			resp, err := client.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			reqDone <- err
+		}()
+
+		<-entered
+		start := time.Now()
 		c.stopProfiler()
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("stopProfiler took too long: %v", elapsed)
+		}
 		if c.profilerSrv != nil {
 			t.Fatal("expected profiler server to be nil after stopProfiler")
 		}
-	}()
-
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/debug/pprof/", nil)
-	if err != nil {
-		t.Fatalf("NewRequestWithContext failed: %v", err)
-	}
-	var client http.Client
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("GET /debug/pprof/ failed: %v", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("unexpected status code: got %d, want %d", resp.StatusCode, http.StatusOK)
-	}
+		if err := <-reqDone; err == nil {
+			t.Fatal("expected active request to terminate when profiler closed")
+		}
+	})
 }

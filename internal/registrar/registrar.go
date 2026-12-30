@@ -27,13 +27,14 @@ type entry struct {
 
 // Match represents a plugin or provider method that satisfies a requested interface.
 type Match struct {
-	Plugin     any
-	PluginType reflect.Type
-	Method     string
-	Weight     uint
-	order      int
-	provider   *provider
-	entry      *entry
+	Plugin        any
+	PluginType    reflect.Type
+	Method        string
+	Weight        uint
+	order         int
+	providerIndex int
+	provider      *provider
+	entry         *entry
 }
 
 // Value returns the initialized plugin value or invokes the bound provider method.
@@ -128,25 +129,27 @@ func (r *Registrar) ImplementsExcept(target, exclude reflect.Type) []Match {
 
 		if e.pluginType.Implements(target) {
 			matches = append(matches, Match{
-				Plugin:     e.plugin,
-				PluginType: e.pluginType,
-				Weight:     e.weight,
-				order:      e.order,
-				entry:      e,
+				Plugin:        e.plugin,
+				PluginType:    e.pluginType,
+				Weight:        e.weight,
+				order:         e.order,
+				providerIndex: -1,
+				entry:         e,
 			})
 			continue
 		}
 
-		for _, p := range e.providers {
+		for idx, p := range e.providers {
 			if p.retType.Implements(target) {
 				matches = append(matches, Match{
-					Plugin:     e.plugin,
-					PluginType: e.pluginType,
-					Method:     p.method,
-					Weight:     e.weight,
-					order:      e.order,
-					provider:   p,
-					entry:      e,
+					Plugin:        e.plugin,
+					PluginType:    e.pluginType,
+					Method:        p.method,
+					Weight:        e.weight,
+					order:         e.order,
+					providerIndex: idx,
+					provider:      p,
+					entry:         e,
 				})
 			}
 		}
@@ -156,7 +159,10 @@ func (r *Registrar) ImplementsExcept(target, exclude reflect.Type) []Match {
 		if c := cmp.Compare(b.Weight, a.Weight); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.order, b.order)
+		if c := cmp.Compare(a.order, b.order); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.providerIndex, b.providerIndex)
 	})
 
 	return matches

@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	defaultStopTimeout       = 30 * time.Second
-	defaultReadHeaderTimeout = 5 * time.Minute
+	defaultStopTimeout         = 30 * time.Second
+	defaultProfilerStopTimeout = 5 * time.Second
+	defaultReadHeaderTimeout   = 5 * time.Minute
 )
 
 // Endure manages plugin registration, dependency resolution, initialization, serving, and shutdown.
@@ -62,10 +63,6 @@ func New(level slog.Leveler, options ...Options) *Endure {
 		if option != nil {
 			option(c)
 		}
-	}
-
-	if c.profilerAddr != "" {
-		c.startProfiler(c.profilerAddr)
 	}
 
 	return c
@@ -116,8 +113,8 @@ func (e *Endure) Register(vertex any) error {
 		outDeps := val.Provides()
 		providerOuts = make([]*dep.Out, 0, len(outDeps))
 		for _, out := range outDeps {
-			if out == nil {
-				return errors.E(op, errors.Providers, errors.Errorf("plugin %s returned a nil provider entry", t.String()))
+			if out == nil || out.Type == nil || out.Type.Kind() != reflect.Interface {
+				return errors.E(op, errors.Providers, errors.Errorf("plugin %s returned an invalid provider entry", t.String()))
 			}
 			providerOuts = append(providerOuts, out)
 		}
@@ -221,6 +218,10 @@ func (e *Endure) Serve() (<-chan *Result, error) {
 		return nil, err
 	}
 
+	if e.profilerAddr != "" && e.profilerSrv == nil {
+		e.startProfiler(e.profilerAddr)
+	}
+
 	e.log.Debug("serving")
 
 	return resCh, nil
@@ -230,8 +231,8 @@ func (e *Endure) Serve() (<-chan *Result, error) {
 func (e *Endure) Stop() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	defer e.stopProfiler()
 
-	e.stopProfiler()
 	e.stopPollers()
 
 	if e.graph.Len() == 0 {
@@ -268,16 +269,17 @@ func (e *Endure) Plugins() []string {
 }
 
 func (e *Endure) clean() {
+	e.stopProfiler()
 	e.graph.Clean()
 	e.registrar.Clean()
 }
 
-func (e *Endure) startProfiler(addr string) {
+func (e *Endure) startProfiler(addr string) string {
 	var lc net.ListenConfig
 	ln, err := lc.Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		e.log.Error("failed to start profiler listener", slog.String("addr", addr), slog.Any("error", err))
-		return
+		return ""
 	}
 
 	mux := http.NewServeMux()
@@ -298,6 +300,8 @@ func (e *Endure) startProfiler(addr string) {
 			e.log.Error("profiler server failed", slog.Any("error", err))
 		}
 	})
+
+	return ln.Addr().String()
 }
 
 func (e *Endure) stopProfiler() {
@@ -305,11 +309,13 @@ func (e *Endure) stopProfiler() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), e.stopTimeout)
+	timeout := min(e.stopTimeout, defaultProfilerStopTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	if err := e.profilerSrv.Shutdown(ctx); err != nil {
 		e.log.Error("failed to stop profiler server", slog.Any("error", err))
+		_ = e.profilerSrv.Close()
 	}
 	e.profilerWG.Wait()
 	e.profilerSrv = nil

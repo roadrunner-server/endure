@@ -55,6 +55,11 @@ func newOut(iface reflect.Type, method any) *Out {
 		panic("provider must be a function")
 	}
 
+	fnVal := reflect.ValueOf(method)
+	if fnVal.IsNil() {
+		panic("provider function cannot be nil")
+	}
+
 	if r.NumIn() > 0 {
 		panic("provider function must not accept arguments")
 	}
@@ -75,7 +80,6 @@ func newOut(iface reflect.Type, method any) *Out {
 		panic("provider function must return (T) or (T, error)")
 	}
 
-	fnVal := reflect.ValueOf(method)
 	call := func() (reflect.Value, error) {
 		vals := fnVal.Call(nil)
 		if len(vals) == 2 {

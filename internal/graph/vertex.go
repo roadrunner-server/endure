@@ -24,11 +24,6 @@ func (v *Vertex) Plugin() any {
 	return v.plugin
 }
 
-// Weight returns the scheduling weight assigned to the vertex.
-func (v *Vertex) Weight() uint {
-	return v.weight
-}
-
 // IsActive reports whether the vertex is still active in the graph.
 func (v *Vertex) IsActive() bool {
 	return v.active

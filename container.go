@@ -9,10 +9,6 @@ import (
 const (
 	// InitMethodName is the required initialization method name for plugins.
 	InitMethodName = "Init"
-	// ServeMethodName is the Serve method name for Service plugins.
-	ServeMethodName = "Serve"
-	// StopMethodName is the Stop method name for Service plugins.
-	StopMethodName = "Stop"
 )
 
 // Result contains an asynchronous Serve error reported by a plugin vertex.

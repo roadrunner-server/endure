@@ -137,10 +137,20 @@ func TestOutCallUnbound(t *testing.T) {
 func TestBindAndProvidePanics(t *testing.T) {
 	t.Parallel()
 
+	var typedNilFn func() *testStruct
+
 	cases := []struct {
 		name string
 		fn   func()
 	}{
+		{
+			name: "bind typed nil function",
+			fn:   func() { _ = Bind((*fooBar)(nil), typedNilFn) },
+		},
+		{
+			name: "provide typed nil function",
+			fn:   func() { _ = Provide[fooBar](typedNilFn) },
+		},
 		{
 			name: "bind nil type",
 			fn:   func() { _ = Bind(nil, func() *testStruct { return nil }) },

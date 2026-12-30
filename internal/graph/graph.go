@@ -46,11 +46,6 @@ func (g *Graph) AddVertex(id reflect.Type, plugin any, weight uint) *Vertex {
 	return v
 }
 
-// VertexByID returns the vertex for the given type key, or nil if absent.
-func (g *Graph) VertexByID(id reflect.Type) *Vertex {
-	return g.vertices[id]
-}
-
 // AddEdge adds a directed dependency edge from srcID to destID if both vertices exist.
 func (g *Graph) AddEdge(edgeType EdgeType, srcID, destID reflect.Type) {
 	src := g.vertices[srcID]

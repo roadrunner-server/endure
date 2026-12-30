@@ -48,10 +48,10 @@ func TestGraphBasicOperations(t *testing.T) {
 	if !g.HasVertex(typeA) || g.HasVertex(typeC) {
 		t.Fatal("unexpected HasVertex result")
 	}
-	if g.VertexByID(typeA) != vA || vA.Plugin() != pA || vA.Weight() != 5 || !vA.IsActive() {
+	if g.vertices[typeA] != vA || vA.Plugin() != pA || vA.weight != 5 || !vA.IsActive() {
 		t.Fatal("unexpected vertex metadata")
 	}
-	if g.VertexByID(typeC) != nil {
+	if g.vertices[typeC] != nil {
 		t.Fatal("expected nil for missing vertex")
 	}
 

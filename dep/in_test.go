@@ -53,6 +53,20 @@ func TestFitsAndCollect(t *testing.T) {
 			t.Fatalf("unexpected callback value: got %v, want %v", got, impl)
 		}
 	})
+
+	t.Run("collect passes nil interface without panic", func(t *testing.T) {
+		t.Parallel()
+
+		var got barBaz = &barBazImpl{}
+		in := Collect(func(v barBaz) {
+			got = v
+		})
+
+		in.Callback(nil)
+		if got != nil {
+			t.Fatalf("expected nil value, got %v", got)
+		}
+	})
 }
 
 func TestFitsAndCollectPanics(t *testing.T) {

@@ -24,7 +24,7 @@ func Visualize() Options {
 	}
 }
 
-// EnableProfiler starts a net/http/pprof server on 0.0.0.0:6061 until Stop is called.
+// EnableProfiler starts a net/http/pprof server on 0.0.0.0:6061 during Serve until Stop is called.
 func EnableProfiler() Options {
 	return func(endure *Endure) {
 		endure.profilerAddr = defaultProfilerAddr

@@ -148,6 +148,6 @@ func (s *Server) Collects() []*dep.In {
 - `GracefulShutdownTimeout(d time.Duration)`: sets the per-plugin shutdown timeout used during `Stop`. Non-positive values are ignored.
 - `Visualize()`: writes the resolved dependency graph in Graphviz DOT format to `stderr` during `Init`.
 - `WithLogger(log *slog.Logger)`: sets a custom `slog.Logger`. A nil logger is ignored.
-- `EnableProfiler()`: starts a `net/http/pprof` server on `0.0.0.0:6061` until `Stop` is called.
+- `EnableProfiler()`: starts a `net/http/pprof` server on `0.0.0.0:6061` during `Serve` until `Stop` is called.
 
 See [examples/sample_1](examples/sample_1) for a complete runnable example.
