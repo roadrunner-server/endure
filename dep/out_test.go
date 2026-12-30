@@ -102,6 +102,9 @@ func TestBindAndProvide(t *testing.T) {
 			t.Parallel()
 
 			out := tc.build()
+			if !out.IsBound() {
+				t.Fatal("expected IsBound to return true")
+			}
 			if out.Type != reflect.TypeFor[fooBar]() {
 				t.Fatalf("unexpected type: got %v, want %v", out.Type, reflect.TypeFor[fooBar]())
 			}
@@ -124,11 +127,17 @@ func TestOutCallUnbound(t *testing.T) {
 	t.Parallel()
 
 	var nilOut *Out
+	if nilOut.IsBound() {
+		t.Fatal("expected nil Out not to be bound")
+	}
 	if _, err := nilOut.Call(); err == nil {
 		t.Fatal("expected error for nil Out")
 	}
 
 	empty := &Out{}
+	if empty.IsBound() {
+		t.Fatal("expected empty Out not to be bound")
+	}
 	if _, err := empty.Call(); err == nil {
 		t.Fatal("expected error for unbound Out")
 	}

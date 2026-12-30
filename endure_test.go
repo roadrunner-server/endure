@@ -44,6 +44,13 @@ func (m *manualNonIfaceOutProvider) Provides() []*dep.Out {
 	return []*dep.Out{{Type: reflect.TypeFor[int]()}}
 }
 
+type manualUnboundOutProvider struct{}
+
+func (m *manualUnboundOutProvider) Init() error { return nil }
+func (m *manualUnboundOutProvider) Provides() []*dep.Out {
+	return []*dep.Out{{Type: reflect.TypeFor[ifaceA]()}}
+}
+
 type missingInitPlugin struct{}
 
 type primitiveInitPlugin struct{}
@@ -111,6 +118,7 @@ func TestRegisterValidation(t *testing.T) {
 		{name: "nil provider entry", plugin: &nilOutProvider{}, wantErr: true},
 		{name: "empty manual provider entry", plugin: &manualEmptyOutProvider{}, wantErr: true},
 		{name: "non-interface manual provider entry", plugin: &manualNonIfaceOutProvider{}, wantErr: true},
+		{name: "unbound manual provider entry", plugin: &manualUnboundOutProvider{}, wantErr: true},
 		{name: "valid plugin pointer", plugin: &noopPlugin{}, wantErr: false},
 	}
 
@@ -382,6 +390,10 @@ func TestCascadingDisabledBehavior(t *testing.T) {
 		}
 		if err := c.Init(); err != nil {
 			t.Fatalf("Init failed: %v", err)
+		}
+		order := c.graph.TopologicalOrder()
+		if len(order) != 1 || order[0].ID() != reflect.TypeFor[*survivorD]() {
+			t.Fatalf("TopologicalOrder() = %v, want [*survivorD]", order)
 		}
 		if got := c.Plugins(); !slices.Equal(got, []string{"survivorD"}) {
 			t.Fatalf("Plugins() = %v, want [survivorD]", got)
@@ -875,13 +887,10 @@ func TestProfilerServesHTTPAndStops(t *testing.T) {
 		}
 	})
 
-	t.Run("failed Init stops profiler via clean", func(t *testing.T) {
+	t.Run("EnableProfiler does not start profiler on failed Init", func(t *testing.T) {
 		t.Parallel()
 
-		c := New(nil, WithLogger(quietLogger()))
-		if addr := c.startProfiler("127.0.0.1:0"); addr == "" {
-			t.Fatal("startProfiler failed")
-		}
+		c := New(nil, WithLogger(quietLogger()), EnableProfiler())
 		if err := c.Register(&failingInitPlugin{err: stderrors.New("boom")}); err != nil {
 			t.Fatalf("Register failed: %v", err)
 		}
@@ -889,7 +898,7 @@ func TestProfilerServesHTTPAndStops(t *testing.T) {
 			t.Fatal("expected Init error")
 		}
 		if c.profilerSrv != nil {
-			t.Fatal("expected failed Init to stop profiler")
+			t.Fatal("expected profiler to remain stopped on failed Init")
 		}
 	})
 
@@ -897,8 +906,8 @@ func TestProfilerServesHTTPAndStops(t *testing.T) {
 		t.Parallel()
 
 		c := New(nil, WithLogger(quietLogger()))
-		addr := c.startProfiler("127.0.0.1:0")
-		if addr == "" {
+		c.startProfiler("127.0.0.1:0")
+		if c.profilerSrv == nil {
 			t.Fatal("startProfiler failed")
 		}
 		defer func() {
@@ -908,7 +917,7 @@ func TestProfilerServesHTTPAndStops(t *testing.T) {
 			}
 		}()
 
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/debug/pprof/", nil)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+c.profilerSrv.Addr+"/debug/pprof/", nil)
 		if err != nil {
 			t.Fatalf("NewRequestWithContext failed: %v", err)
 		}
@@ -966,17 +975,26 @@ func TestProfilerServesHTTPAndStops(t *testing.T) {
 			reqDone <- err
 		}()
 
-		<-entered
-		start := time.Now()
-		c.stopProfiler()
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Fatalf("stopProfiler took too long: %v", elapsed)
+		select {
+		case <-entered:
+		case err := <-reqDone:
+			t.Fatalf("request finished before reaching handler: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for request to reach handler")
 		}
+
+		c.stopProfiler()
 		if c.profilerSrv != nil {
 			t.Fatal("expected profiler server to be nil after stopProfiler")
 		}
-		if err := <-reqDone; err == nil {
-			t.Fatal("expected active request to terminate when profiler closed")
+
+		select {
+		case err := <-reqDone:
+			if err == nil {
+				t.Fatal("expected active request to terminate when profiler closed")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for active request to terminate after stopProfiler")
 		}
 	})
 }

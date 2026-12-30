@@ -15,6 +15,11 @@ type Out struct {
 	call   func() (reflect.Value, error)
 }
 
+// IsBound reports whether o has a bound provider function.
+func (o *Out) IsBound() bool {
+	return o != nil && o.call != nil
+}
+
 // Call invokes the bound provider function and returns its value or error.
 func (o *Out) Call() (reflect.Value, error) {
 	if o == nil || o.call == nil {

@@ -156,13 +156,11 @@ func (r *Registrar) ImplementsExcept(target, exclude reflect.Type) []Match {
 	}
 
 	slices.SortFunc(matches, func(a, b Match) int {
-		if c := cmp.Compare(b.Weight, a.Weight); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.order, b.order); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.providerIndex, b.providerIndex)
+		return cmp.Or(
+			cmp.Compare(b.Weight, a.Weight),
+			cmp.Compare(a.order, b.order),
+			cmp.Compare(a.providerIndex, b.providerIndex),
+		)
 	})
 
 	return matches

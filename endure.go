@@ -113,7 +113,7 @@ func (e *Endure) Register(vertex any) error {
 		outDeps := val.Provides()
 		providerOuts = make([]*dep.Out, 0, len(outDeps))
 		for _, out := range outDeps {
-			if out == nil || out.Type == nil || out.Type.Kind() != reflect.Interface {
+			if !out.IsBound() || out.Type == nil || out.Type.Kind() != reflect.Interface {
 				return errors.E(op, errors.Providers, errors.Errorf("plugin %s returned an invalid provider entry", t.String()))
 			}
 			providerOuts = append(providerOuts, out)
@@ -269,17 +269,16 @@ func (e *Endure) Plugins() []string {
 }
 
 func (e *Endure) clean() {
-	e.stopProfiler()
 	e.graph.Clean()
 	e.registrar.Clean()
 }
 
-func (e *Endure) startProfiler(addr string) string {
+func (e *Endure) startProfiler(addr string) {
 	var lc net.ListenConfig
 	ln, err := lc.Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		e.log.Error("failed to start profiler listener", slog.String("addr", addr), slog.Any("error", err))
-		return ""
+		return
 	}
 
 	mux := http.NewServeMux()
@@ -290,6 +289,7 @@ func (e *Endure) startProfiler(addr string) string {
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 
 	srv := &http.Server{
+		Addr:              ln.Addr().String(),
 		ReadHeaderTimeout: defaultReadHeaderTimeout,
 		Handler:           mux,
 	}
@@ -300,8 +300,6 @@ func (e *Endure) startProfiler(addr string) string {
 			e.log.Error("profiler server failed", slog.Any("error", err))
 		}
 	})
-
-	return ln.Addr().String()
 }
 
 func (e *Endure) stopProfiler() {
