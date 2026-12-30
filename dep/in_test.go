@@ -5,17 +5,105 @@ import (
 	"testing"
 )
 
-type BarBaz interface {
+type barBaz interface {
 	Bar()
-	b()
 }
 
-func TestImplements(t *testing.T) {
-	in := Fits(func(p any) {
-		println("foo")
-	}, (*BarBaz)(nil))
+type barBazImpl struct{}
 
-	if reflect.Interface != in.Type.Kind() {
-		t.Fail()
+func (b *barBazImpl) Bar() {}
+
+func TestFitsAndCollect(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fits invokes callback with value", func(t *testing.T) {
+		t.Parallel()
+
+		var got any
+		in := Fits(func(p any) {
+			got = p
+		}, (*barBaz)(nil))
+
+		if in.Type != reflect.TypeFor[barBaz]() {
+			t.Fatalf("unexpected type: got %v, want %v", in.Type, reflect.TypeFor[barBaz]())
+		}
+
+		impl := &barBazImpl{}
+		in.Callback(impl)
+		if got != impl {
+			t.Fatalf("unexpected callback value: got %v, want %v", got, impl)
+		}
+	})
+
+	t.Run("collect invokes typed callback", func(t *testing.T) {
+		t.Parallel()
+
+		var got barBaz
+		in := Collect(func(v barBaz) {
+			got = v
+		})
+
+		if in.Type != reflect.TypeFor[barBaz]() {
+			t.Fatalf("unexpected type: got %v, want %v", in.Type, reflect.TypeFor[barBaz]())
+		}
+
+		impl := &barBazImpl{}
+		in.Callback(impl)
+		if got != impl {
+			t.Fatalf("unexpected callback value: got %v, want %v", got, impl)
+		}
+	})
+}
+
+func TestFitsAndCollectPanics(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		fn   func()
+	}{
+		{
+			name: "fits nil callback",
+			fn:   func() { _ = Fits(nil, (*barBaz)(nil)) },
+		},
+		{
+			name: "fits nil type",
+			fn:   func() { _ = Fits(func(any) {}, nil) },
+		},
+		{
+			name: "fits non-pointer type",
+			fn:   func() { _ = Fits(func(any) {}, barBazImpl{}) },
+		},
+		{
+			name: "fits pointer to struct",
+			fn:   func() { _ = Fits(func(any) {}, (*barBazImpl)(nil)) },
+		},
+		{
+			name: "collect nil callback",
+			fn:   func() { _ = Collect[barBaz](nil) },
+		},
+		{
+			name: "collect non-interface type",
+			fn:   func() { _ = Collect(func(barBazImpl) {}) },
+		},
 	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assertPanics(t, tc.fn)
+		})
+	}
+}
+
+func assertPanics(t *testing.T, fn func()) {
+	t.Helper()
+
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic, got none")
+		}
+	}()
+
+	fn()
 }
