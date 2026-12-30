@@ -32,16 +32,22 @@ type nilOutProvider struct{}
 func (n *nilOutProvider) Init() error          { return nil }
 func (n *nilOutProvider) Provides() []*dep.Out { return []*dep.Out{nil} }
 
-type manualEmptyOutProvider struct{}
+type boundNilTypeOutProvider struct{}
 
-func (m *manualEmptyOutProvider) Init() error          { return nil }
-func (m *manualEmptyOutProvider) Provides() []*dep.Out { return []*dep.Out{{}} }
+func (m *boundNilTypeOutProvider) Init() error { return nil }
+func (m *boundNilTypeOutProvider) Provides() []*dep.Out {
+	out := dep.Provide[ifaceA](func() *providedA { return &providedA{} })
+	out.Type = nil
+	return []*dep.Out{out}
+}
 
-type manualNonIfaceOutProvider struct{}
+type boundNonIfaceOutProvider struct{}
 
-func (m *manualNonIfaceOutProvider) Init() error { return nil }
-func (m *manualNonIfaceOutProvider) Provides() []*dep.Out {
-	return []*dep.Out{{Type: reflect.TypeFor[int]()}}
+func (m *boundNonIfaceOutProvider) Init() error { return nil }
+func (m *boundNonIfaceOutProvider) Provides() []*dep.Out {
+	out := dep.Provide[ifaceA](func() *providedA { return &providedA{} })
+	out.Type = reflect.TypeFor[int]()
+	return []*dep.Out{out}
 }
 
 type manualUnboundOutProvider struct{}
@@ -116,8 +122,8 @@ func TestRegisterValidation(t *testing.T) {
 		{name: "typed nil pointer", plugin: typedNil, wantErr: true},
 		{name: "pointer to int", plugin: new(42), wantErr: true},
 		{name: "nil provider entry", plugin: &nilOutProvider{}, wantErr: true},
-		{name: "empty manual provider entry", plugin: &manualEmptyOutProvider{}, wantErr: true},
-		{name: "non-interface manual provider entry", plugin: &manualNonIfaceOutProvider{}, wantErr: true},
+		{name: "bound provider with nil type", plugin: &boundNilTypeOutProvider{}, wantErr: true},
+		{name: "bound provider with non-interface type", plugin: &boundNonIfaceOutProvider{}, wantErr: true},
 		{name: "unbound manual provider entry", plugin: &manualUnboundOutProvider{}, wantErr: true},
 		{name: "valid plugin pointer", plugin: &noopPlugin{}, wantErr: false},
 	}
@@ -887,18 +893,24 @@ func TestProfilerServesHTTPAndStops(t *testing.T) {
 		}
 	})
 
-	t.Run("EnableProfiler does not start profiler on failed Init", func(t *testing.T) {
+	t.Run("EnableProfiler does not start profiler on failed Serve", func(t *testing.T) {
 		t.Parallel()
 
 		c := New(nil, WithLogger(quietLogger()), EnableProfiler())
-		if err := c.Register(&failingInitPlugin{err: stderrors.New("boom")}); err != nil {
+		c.profilerAddr = "127.0.0.1:0"
+		defer c.stopProfiler()
+
+		if err := c.Register(&immediateErrService{err: stderrors.New("boom")}); err != nil {
 			t.Fatalf("Register failed: %v", err)
 		}
-		if err := c.Init(); err == nil {
-			t.Fatal("expected Init error")
+		if err := c.Init(); err != nil {
+			t.Fatalf("Init failed: %v", err)
+		}
+		if _, err := c.Serve(); err == nil {
+			t.Fatal("expected Serve error")
 		}
 		if c.profilerSrv != nil {
-			t.Fatal("expected profiler to remain stopped on failed Init")
+			t.Fatal("expected profiler to remain stopped on failed Serve")
 		}
 	})
 
