@@ -1,136 +1,141 @@
 package endure
 
 import (
+	"log/slog"
 	"reflect"
 
-	"github.com/roadrunner-server/endure/v2/graph"
+	"github.com/roadrunner-server/endure/v2/internal/graph"
 	"github.com/roadrunner-server/errors"
-	"go.uber.org/zap"
 )
 
-func (e *Endure) resolveCollectorEdges(plugin any) error {
-	// vertexID string, vertex any same vertex
-	collector := plugin.(Collector)
+func initArgTypes(t reflect.Type) ([]reflect.Type, error) {
+	initMethod, ok := t.MethodByName(InitMethodName)
+	if !ok {
+		return nil, errors.Errorf("plugin %s must implement Init(...) error", t.String())
+	}
 
-	// retrieve the needed dependencies via Collects
-	inEntries := collector.Collects()
+	if initMethod.Type.NumOut() != 1 || initMethod.Type.Out(0) != reflect.TypeFor[error]() {
+		return nil, errors.Errorf("plugin %s Init method must return only error", t.String())
+	}
 
-	for i := range inEntries {
-		res := e.registar.ImplementsExcept(inEntries[i].Type, plugin)
-		if len(res) > 0 {
-			for j := range res {
-				e.graph.AddEdge(graph.CollectsConnection, res[j].Plugin(), plugin)
-				e.log.Debug("collects edge found",
-					zap.String("method", res[j].Method()),
-					zap.String("src", e.graph.VertexById(res[j].Plugin()).ID().String()),
-					zap.String("dest", e.graph.VertexById(plugin).ID().String()))
+	argCount := initMethod.Type.NumIn() - 1
+	if argCount <= 0 {
+		return nil, nil
+	}
+
+	args := make([]reflect.Type, argCount)
+	for i := range argCount {
+		argType := initMethod.Type.In(i + 1)
+		if argType.Kind() != reflect.Interface {
+			return nil, errors.Errorf("plugin %s Init argument %s must be an interface", t.String(), argType.String())
+		}
+		args[i] = argType
+	}
+
+	return args, nil
+}
+
+func (e *Endure) hasAllInitDeps(v *graph.Vertex, argTypes []reflect.Type) bool {
+	for _, argType := range argTypes {
+		if len(e.registrar.ImplementsExcept(argType, v.ID())) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Endure) resolveEdges() (map[reflect.Type][]reflect.Type, error) {
+	vertices := e.graph.Vertices()
+	initArgs := make(map[reflect.Type][]reflect.Type, len(vertices))
+
+	for _, v := range vertices {
+		args, err := initArgTypes(v.ID())
+		if err != nil {
+			return nil, err
+		}
+		initArgs[v.ID()] = args
+
+		if collector, ok := v.Plugin().(Collector); ok {
+			for _, in := range collector.Collects() {
+				if in == nil || in.Type == nil {
+					return nil, errors.Errorf("plugin %s returned a nil collector entry", v.ID().String())
+				}
 			}
 		}
 	}
 
-	return nil
-}
-
-// resolveEdges adds edges between the vertices
-// At this point, we know all plugins and all 'provides' values
-func (e *Endure) resolveEdges() error {
-	vertices := e.graph.Vertices()
-
-	for i := range vertices {
-		vertex := e.graph.VertexById(vertices[i].Plugin())
-		initMethod, ok := vertex.ID().MethodByName(InitMethodName)
-		if !ok {
-			return errors.E("plugin should have the `Init(...) error` method")
-		}
-
-		args := make([]reflect.Type, initMethod.Type.NumIn())
-		for j := range initMethod.Type.NumIn() {
-			if isPrimitive(initMethod.Type.In(j).String()) {
-				e.log.Error(
-					"primitive type in the function parameters",
-					zap.String("plugin", vertices[i].ID().String()),
-					zap.String("type", initMethod.Type.In(j).String()),
-				)
-
-				return errors.E("Init method should not receive primitive types (like string, int, etc). It should receive only interfaces")
-			}
-
-			// check kind only for the 1..n In types (0-th is always receiver)
-			if j > 0 {
-				if initMethod.Type.In(j).Kind() != reflect.Interface {
-					return errors.E("argument passed to the Init should be of the Interface type: e.g: func(p *Plugin) Init(io.Writer), not func(p *Plugin) Init(SomeStructure)")
-				}
-			}
-
-			args[j] = initMethod.Type.In(j)
-		}
-
-		// we need to have the same number of plugins which implements the needed dep
-		count := 0
-		if len(args) > 1 {
-			for j := 1; j < len(args); j++ {
-				res := e.registar.ImplementsExcept(args[j], vertices[i].Plugin())
-				if len(res) > 0 {
-					count += 1
-					for k := range res {
-						// add graph edge
-						e.graph.AddEdge(graph.InitConnection, res[k].Plugin(), vertex.Plugin())
-						// log
-						e.log.Debug(
-							"init edge found",
-							zap.Any("src", e.graph.VertexById(res[k].Plugin()).ID().String()),
-							zap.Any("dest", e.graph.VertexById(vertex.Plugin()).ID().String()),
-						)
-					}
-				}
-			}
-
-			// we should have here exactly the same number of the deps implementing every particular arg
-			if count != len(args[1:]) {
-				// if there are no plugins that implement Init deps, remove this vertex from the tree
-				del := e.graph.Remove(vertices[i].Plugin())
-				for k := range del {
-					e.registar.Remove(del[k].Plugin())
-					e.log.Debug(
-						"plugin disabled, not enough Init dependencies",
-						zap.String("name", del[k].ID().String()),
-					)
-				}
-
+	// Prune plugins whose required Init dependencies cannot be satisfied, repeating until stable.
+	for {
+		removed := false
+		for _, v := range vertices {
+			if !v.IsActive() {
 				continue
 			}
+			if !e.hasAllInitDeps(v, initArgs[v.ID()]) {
+				e.graph.Deactivate(v)
+				e.registrar.Remove(v.ID())
+				e.log.Debug("plugin disabled, not enough Init dependencies", slog.String("name", v.ID().String()))
+				removed = true
+			}
 		}
+		if !removed {
+			break
+		}
+	}
 
-		// we don't have a collector() method
-		if _, okc := vertices[i].Plugin().(Collector); !okc {
+	for _, v := range vertices {
+		if !v.IsActive() {
 			continue
 		}
 
-		err := e.resolveCollectorEdges(vertices[i].Plugin())
-		if err != nil {
-			return err
+		for _, argType := range initArgs[v.ID()] {
+			for _, m := range e.registrar.ImplementsExcept(argType, v.ID()) {
+				e.graph.AddEdge(graph.InitConnection, m.PluginType, v.ID())
+				e.log.Debug(
+					"init edge found",
+					slog.String("src", m.PluginType.String()),
+					slog.String("dest", v.ID().String()),
+				)
+			}
+		}
+
+		collector, ok := v.Plugin().(Collector)
+		if !ok {
+			continue
+		}
+		for _, in := range collector.Collects() {
+			for _, m := range e.registrar.ImplementsExcept(in.Type, v.ID()) {
+				e.graph.AddEdge(graph.CollectsConnection, m.PluginType, v.ID())
+				e.log.Debug(
+					"collects edge found",
+					slog.String("method", m.Method),
+					slog.String("src", m.PluginType.String()),
+					slog.String("dest", v.ID().String()),
+				)
+			}
 		}
 	}
 
 	e.graph.TopologicalSort()
 
-	// to notify user about the disabled plugins
-	// after topological sorting, we remove all plugins with indegree > 0, because there are no edges to them
-	if len(e.graph.TopologicalOrder()) != len(e.graph.Vertices()) {
-		tpl := e.graph.TopologicalOrder()
-		vrt := e.graph.Vertices()
-
-		tmpM := make(map[string]struct{}, 2)
-		for _, v := range tpl {
-			tmpM[v.ID().String()] = struct{}{}
-		}
-
-		for _, v := range vrt {
-			if _, ok := tmpM[v.ID().String()]; !ok {
-				e.log.Warn("topological sort, plugin disabled", zap.String("plugin", v.ID().String()))
-			}
-		}
+	sorted := e.graph.TopologicalOrder()
+	inOrder := make(map[*graph.Vertex]struct{}, len(sorted))
+	for _, v := range sorted {
+		inOrder[v] = struct{}{}
 	}
 
-	return nil
+	// Exclude cyclic vertices and their dependents so later phases never resolve against them.
+	for _, v := range vertices {
+		if !v.IsActive() {
+			continue
+		}
+		if _, ok := inOrder[v]; ok {
+			continue
+		}
+		e.log.Warn("topological sort, plugin disabled", slog.String("plugin", v.ID().String()))
+		e.graph.Deactivate(v)
+		e.registrar.Remove(v.ID())
+	}
+
+	return initArgs, nil
 }

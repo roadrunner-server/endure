@@ -46,7 +46,7 @@ func TestEndure_MainThread_Init(t *testing.T) {
 
 	wg := &sync.WaitGroup{}
 
-	now := time.Now().Second()
+	start := time.Now()
 	wg.Add(1)
 	go func() {
 		for r := range res {
@@ -58,9 +58,8 @@ func TestEndure_MainThread_Init(t *testing.T) {
 	}()
 	wg.Wait()
 
-	after := time.Now().Second()
-	// after - now should not be more than 11 as we set in NewContainer
-	assert.Greater(t, 11, after-now)
+	// elapsed time should not exceed 11 seconds as configured
+	assert.Less(t, time.Since(start), 11*time.Second)
 }
 
 func TestEndure_Init(t *testing.T) {

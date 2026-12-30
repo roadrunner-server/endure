@@ -1,101 +1,126 @@
 package endure
 
 import (
+	"context"
+	stderrors "errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
-	// pprof will be enabled in debug mode
 	"net/http/pprof"
+	"os"
 	"reflect"
 	"sync"
 	"time"
 
-	"github.com/roadrunner-server/endure/v2/graph"
-	"github.com/roadrunner-server/endure/v2/logger"
-	"github.com/roadrunner-server/endure/v2/registar"
+	"github.com/roadrunner-server/endure/v2/dep"
+	"github.com/roadrunner-server/endure/v2/internal/graph"
+	"github.com/roadrunner-server/endure/v2/internal/registrar"
 	"github.com/roadrunner-server/errors"
-	"go.uber.org/zap"
 )
 
-// Endure struct represent main endure repr
-type Endure struct {
-	/// NEW
-	registar *registar.Registar
-	///
-	mu sync.RWMutex
-	// Dependency graph
-	graph *graph.Graph
-	// log
-	log         *zap.Logger
-	stopTimeout time.Duration
-	profiler    bool
-	visualize   bool
+const (
+	defaultStopTimeout       = 30 * time.Second
+	defaultReadHeaderTimeout = 5 * time.Minute
+)
 
-	// main thread
-	handleErrorCh chan *result
+// Endure manages plugin registration, dependency resolution, initialization, serving, and shutdown.
+type Endure struct {
+	mu          sync.RWMutex
+	registrar   *registrar.Registrar
+	graph       *graph.Graph
+	log         *slog.Logger
+	stopTimeout time.Duration
+
+	profilerAddr string
+	profilerSrv  *http.Server
+	profilerWG   sync.WaitGroup
+
+	visualize bool
+	dotWriter io.Writer
+
+	serving       bool
+	pollCancel    context.CancelFunc
+	pollWG        sync.WaitGroup
 	userResultsCh chan *Result
 }
 
-// Options is the 'endure' options
+// Options configures an Endure container during New.
 type Options func(endure *Endure)
 
-// New returns empty endure container
+// New returns an empty Endure container configured with level and options.
 func New(level slog.Leveler, options ...Options) *Endure {
-	if level == nil {
-		level = slog.LevelDebug
-	}
-
-	// error handling is omitted because we are sure that the logger will be created
-	zlog, _ := logger.BuildLogger(level)
-
 	c := &Endure{
-		registar:    registar.New(),
+		registrar:   registrar.New(),
 		graph:       graph.New(),
-		mu:          sync.RWMutex{},
-		stopTimeout: time.Second * 30,
-		log:         zlog.Named("endure"),
+		stopTimeout: defaultStopTimeout,
+		log:         buildLogger(level),
+		dotWriter:   os.Stderr,
 	}
 
-	// Main thread channels
-	c.handleErrorCh = make(chan *result)
-	c.userResultsCh = make(chan *Result)
-
-	// append options
 	for _, option := range options {
-		option(c)
+		if option != nil {
+			option(c)
+		}
 	}
 
-	// start profiler server
-	if c.profiler {
-		profile()
+	if c.profilerAddr != "" {
+		c.startProfiler(c.profilerAddr)
 	}
 
 	return c
 }
 
-// Register registers the dependencies in the Endure graph without invoking any methods
+func buildLogger(level slog.Leveler) *slog.Logger {
+	if level == nil {
+		level = slog.LevelDebug
+	}
+
+	opts := &slog.HandlerOptions{Level: level}
+	var handler slog.Handler
+	if level.Level() <= slog.LevelDebug {
+		handler = slog.NewTextHandler(os.Stderr, opts)
+	} else {
+		handler = slog.NewJSONHandler(os.Stderr, opts)
+	}
+
+	return slog.New(handler).With(slog.String("logger", "endure"))
+}
+
+// Register adds a plugin pointer to the container without calling its lifecycle methods.
 func (e *Endure) Register(vertex any) error {
 	const op = errors.Op("endure_register")
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	t := reflect.TypeOf(vertex)
-
-	// t.Kind() - ptr
-	// t.Elem().Kind() - Struct
-	if t.Kind() != reflect.Pointer {
-		return errors.E(op, errors.Register, errors.Errorf("you should pass pointer to the structure instead of value"))
+	if vertex == nil {
+		return errors.E(op, errors.Register, errors.Str("plugin cannot be nil"))
 	}
 
-	/* Collector the type
-	Information we know at this step is:
-	1. vertexID
-	2. Vertex structure value (interface)
-	And we fill vertex with this information
-	*/
+	t := reflect.TypeOf(vertex)
+	if t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct {
+		return errors.E(op, errors.Register, errors.Str("you must pass a pointer to a struct"))
+	}
 
-	if e.graph.HasVertex(vertex) {
-		e.log.Warn("already registered", zap.Error(errors.Errorf("plugin `%s` is already registered", t.String())))
+	if reflect.ValueOf(vertex).IsNil() {
+		return errors.E(op, errors.Register, errors.Str("plugin pointer cannot be nil"))
+	}
+
+	if e.graph.HasVertex(t) {
+		e.log.Warn("already registered", slog.String("plugin", t.String()))
 		return nil
+	}
+
+	var providerOuts []*dep.Out
+	if val, ok := vertex.(Provider); ok {
+		outDeps := val.Provides()
+		providerOuts = make([]*dep.Out, 0, len(outDeps))
+		for _, out := range outDeps {
+			if out == nil {
+				return errors.E(op, errors.Providers, errors.Errorf("plugin %s returned a nil provider entry", t.String()))
+			}
+			providerOuts = append(providerOuts, out)
+		}
 	}
 
 	weight := uint(1)
@@ -103,58 +128,40 @@ func (e *Endure) Register(vertex any) error {
 		weight = val.Weight()
 		e.log.Debug(
 			"weight added",
-			zap.String("type", reflect.TypeOf(vertex).Elem().String()),
-			zap.String("kind", reflect.TypeOf(vertex).Elem().Kind().String()),
-			zap.Uint64("value", uint64(weight)),
+			slog.String("type", t.Elem().String()),
+			slog.String("kind", t.Elem().Kind().String()),
+			slog.Uint64("value", uint64(weight)),
 		)
 	}
 
-	// push the vertex
-	e.graph.AddVertex(vertex, weight)
-	// add the dependency for the resolver
-	e.registar.Insert(vertex, reflect.TypeOf(vertex), "", weight)
+	e.graph.AddVertex(t, vertex, weight)
+	e.registrar.InsertPlugin(t, vertex, weight)
 
 	e.log.Debug(
 		"type registered",
-		zap.String("type", reflect.TypeOf(vertex).Elem().String()),
-		zap.String("kind", reflect.TypeOf(vertex).Elem().Kind().String()),
-		zap.String("method", "plugin"),
+		slog.String("type", t.Elem().String()),
+		slog.String("kind", t.Elem().Kind().String()),
+		slog.String("method", "plugin"),
 	)
 
-	/*
-		Add the types, which (if) current vertex provides
-		Information we know at this step is:
-		1. vertexID
-		2. Vertex structure value (interface)
-		3. Provided type
-		4. Provided type String fn
-		We add 3 and 4 points to the Vertex
-	*/
-	if val, ok := vertex.(Provider); ok {
-		// get types
-		outDeps := val.Provides()
-
-		// iter
-		for i := range outDeps {
-			e.registar.Insert(vertex, outDeps[i].Type, outDeps[i].Method, weight)
-			e.log.Debug(
-				"provided type registered",
-				zap.String("type", outDeps[i].Type.String()),
-				zap.String("kind", outDeps[i].Type.Kind().String()),
-				zap.String("method", outDeps[i].Method),
-			)
-		}
+	for _, out := range providerOuts {
+		e.registrar.InsertProvider(t, out)
+		e.log.Debug(
+			"provided type registered",
+			slog.String("type", out.Type.String()),
+			slog.String("kind", out.Type.Kind().String()),
+			slog.String("method", out.Method),
+		)
 	}
 
 	return nil
 }
 
-// RegisterAll is the helper for the register to register more than one structure in the endure
+// RegisterAll registers one or more plugins in the container.
 func (e *Endure) RegisterAll(plugins ...any) error {
 	const op = errors.Op("endure_register_all")
 	for _, plugin := range plugins {
-		err := e.Register(plugin)
-		if err != nil {
+		if err := e.Register(plugin); err != nil {
 			return errors.E(op, err)
 		}
 	}
@@ -162,66 +169,72 @@ func (e *Endure) RegisterAll(plugins ...any) error {
 	return nil
 }
 
+// Init resolves dependencies, sorts the graph, initializes active plugins, and runs collectors.
 func (e *Endure) Init() error {
+	const op = errors.Op("endure_initialize")
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	const op = errors.Op("endure_initialize")
-
-	if len(e.graph.Vertices()) == 0 {
+	if e.graph.Len() == 0 {
 		return errors.E(op, errors.Str("no plugins registered"))
 	}
 
-	// traverse the graph
-	err := e.resolveEdges()
+	initArgs, err := e.resolveEdges()
 	if err != nil {
+		e.clean()
 		return errors.E(op, errors.Init, err)
 	}
 
 	if e.visualize {
-		e.graph.WriteDotString()
+		if err := e.graph.WriteDot(e.dotWriter); err != nil {
+			e.log.Error("failed to write graph visualization", slog.Any("error", err))
+		}
 	}
 
-	err = e.init()
-	if err != nil {
+	if err := e.init(initArgs); err != nil {
+		e.clean()
 		return err
 	}
 
-	err = e.collects()
-	if err != nil {
+	if err := e.collects(); err != nil {
+		e.clean()
 		return err
 	}
 
 	return nil
 }
 
-// Serve used to start serving vertices
-// Do not change this method fn, sync with constants in the beginning of this file
+// Serve starts all active Service plugins in topological order.
+// Repeated calls while serving return the existing result channel.
 func (e *Endure) Serve() (<-chan *Result, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.serving {
+		return e.userResultsCh, nil
+	}
+
 	e.log.Debug("preparing to serve")
 
-	e.startMainThread()
-
-	err := e.serve()
+	resCh, err := e.serve()
 	if err != nil {
 		return nil, err
 	}
 
 	e.log.Debug("serving")
 
-	return e.userResultsCh, nil
+	return resCh, nil
 }
 
-// Stop used to shutdown the Endure
-// Do not change this method fn, sync with constants in the beginning of this file
+// Stop stops the profiler, error pollers, and all active Service plugins in reverse dependency order.
 func (e *Endure) Stop() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if len(e.graph.Vertices()) == 0 {
+	e.stopProfiler()
+	e.stopPollers()
+
+	if e.graph.Len() == 0 {
 		return errors.E(errors.Str("no plugins registered"))
 	}
 
@@ -230,45 +243,74 @@ func (e *Endure) Stop() error {
 	return e.stop()
 }
 
+// Plugins returns the names of active plugins in topological order.
 func (e *Endure) Plugins() []string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	v := e.graph.TopologicalOrder()
-	plugins := make([]string, 0, len(v))
+	vertices := e.graph.TopologicalOrder()
+	plugins := make([]string, 0, len(vertices))
 
-	for i := range v {
-		if !v[i].IsActive() {
+	for _, v := range vertices {
+		if !v.IsActive() {
 			continue
 		}
 
-		if val, ok := v[i].Plugin().(Named); ok {
+		if val, ok := v.Plugin().(Named); ok {
 			plugins = append(plugins, val.Name())
 			continue
 		}
 
-		plugins = append(plugins, v[i].ID().String())
+		plugins = append(plugins, v.ID().String())
 	}
 
 	return plugins
 }
 
-func profile() {
-	go func() {
-		mux := http.NewServeMux()
+func (e *Endure) clean() {
+	e.graph.Clean()
+	e.registrar.Clean()
+}
 
-		mux.HandleFunc("/debug/pprof/", pprof.Index)
-		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+func (e *Endure) startProfiler(addr string) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", addr)
+	if err != nil {
+		e.log.Error("failed to start profiler listener", slog.String("addr", addr), slog.Any("error", err))
+		return
+	}
 
-		srv := &http.Server{
-			ReadHeaderTimeout: time.Minute * 5,
-			Handler:           mux,
-			Addr:              "0.0.0.0:6061",
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+
+	srv := &http.Server{
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		Handler:           mux,
+	}
+	e.profilerSrv = srv
+
+	e.profilerWG.Go(func() {
+		if err := srv.Serve(ln); err != nil && !stderrors.Is(err, http.ErrServerClosed) {
+			e.log.Error("profiler server failed", slog.Any("error", err))
 		}
+	})
+}
 
-		_ = srv.ListenAndServe()
-	}()
+func (e *Endure) stopProfiler() {
+	if e.profilerSrv == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), e.stopTimeout)
+	defer cancel()
+
+	if err := e.profilerSrv.Shutdown(ctx); err != nil {
+		e.log.Error("failed to stop profiler server", slog.Any("error", err))
+	}
+	e.profilerWG.Wait()
+	e.profilerSrv = nil
 }

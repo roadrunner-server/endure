@@ -5,35 +5,27 @@ import (
 )
 
 func (e *Endure) collects() error {
+	const op = errors.Op("endure_collects")
 	vertices := e.graph.TopologicalOrder()
 
-	for i := range vertices {
-		if !vertices[i].IsActive() {
+	for _, v := range vertices {
+		if !v.IsActive() {
 			continue
 		}
 
-		if _, ok := vertices[i].Plugin().(Collector); !ok {
+		collector, ok := v.Plugin().(Collector)
+		if !ok {
 			continue
 		}
 
-		// in deps
-		collects := vertices[i].Plugin().(Collector).Collects()
-
-		// get vals
-		for j := range collects {
-			impl := e.registar.ImplementsExcept(collects[j].Type, vertices[i].Plugin())
-			if len(impl) == 0 {
-				continue
-			}
-
-			for k := range impl {
-				value, ok := e.registar.TypeValue(impl[k].Plugin(), collects[j].Type)
-				if !ok {
-					return errors.E("this is likely a bug, nil value from the implements. Value should be initialized due to the topological order")
+		for _, in := range collector.Collects() {
+			matches := e.registrar.ImplementsExcept(in.Type, v.ID())
+			for _, m := range matches {
+				val, err := m.Value()
+				if err != nil {
+					return errors.E(op, err)
 				}
-
-				// call user's callback
-				collects[j].Callback(value.Interface())
+				in.Callback(val.Interface())
 			}
 		}
 	}
