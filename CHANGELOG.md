@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.7.4](https://github.com/roadrunner-server/endure/compare/v2.7.3...v2.7.4) (2026-12-31)
+
+
+### Bug Fixes
+
+* address code review findings across container, dep, and tests ([f8b358d](https://github.com/roadrunner-server/endure/commit/f8b358d9d9281414c09feeebcd2468d2946bd4c0))
+* address Revision 2 review findings ([41def41](https://github.com/roadrunner-server/endure/commit/41def4110c082ec79857e2adc33b8c012ca46882))
+
 ## 2.7.3 (2026-12-29)
 
 ### 🎯 Core
